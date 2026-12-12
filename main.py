@@ -13,9 +13,14 @@
 只想在特定群生效：把 ``group_target_mode`` 设为 ``whitelist``，
 再把群号填进 ``group_whitelist``，其余群完全不参与。
 """
+import asyncio
+import datetime
 import inspect
 import json
+import os
 import time
+
+from astrbot.api.provider import ProviderRequest
 
 from astrbot.api import logger
 from astrbot.api.event import filter, AstrMessageEvent, MessageChain
@@ -39,9 +44,11 @@ CONV_ID_TTL = 60.0
 CONV_ID_MAX = 512
 
 try:  # 兼容包 / 非包两种加载方式
+    from . import proactive
     from .guard import (BurstLimiter, CooldownTracker, check_target,
                         normalize_target_mode, parse_id_set)
 except ImportError:  # pragma: no cover
+    import proactive  # type: ignore
     from guard import (BurstLimiter, CooldownTracker, check_target,
                        normalize_target_mode, parse_id_set)
 
@@ -74,6 +81,10 @@ class SmartReplyPlugin(Star):
         self._conv_ids: dict = {}  # umo -> (conv_id, 写入时间)
         self._inflight: set = set()
         self._warn_at: dict = {}  # 告警来源 -> 上次播报时间（节流用）
+        # ---- 主动消息（proactive）----
+        self._pro_task: asyncio.Task | None = None
+        self._pro_stop = False
+        self._pro_cleanup: set[str] = set()   # 待清理惰性消息的会话
 
     # ---------------- 配置读取 ----------------
     def _bool(self, key: str, default: bool = True) -> bool:
@@ -94,11 +105,6 @@ class SmartReplyPlugin(Star):
         """总开关：关闭后本插件完全不参与。"""
         return self._bool("enabled", True)
 
-    def _no_quote(self) -> bool:
-        """保留的兼容开关：2.2.0 起发送一律走 event.send，恒为直接发送。"""
-        return True
-
-    # -------- 频次粗筛 --------
     def _window(self) -> float:
         """粗筛看最近多少秒的消息。"""
         return self._num("window_seconds", 120, 5, 3600, float)
@@ -628,11 +634,475 @@ class SmartReplyPlugin(Star):
         finally:
             self._inflight.discard(session_key)
 
+    @filter.command("主动", alias={"proactive"})
+    async def cmd_proactive_status(self, event: AstrMessageEvent):
+        """查看主动消息当前状态（目标 / 护栏 / 今天发了几条）。"""
+        targets = self._pro_targets()
+        st = self._pro_state()
+        lines = [
+            "主动消息：%s" % ("已启用" if self._pro_enabled() else "未启用（proactive_enabled=false）"),
+            "目标：%s" % (targets or "（空）"),
+            "时段：%s｜安静≥%.1fh｜间隔≥%.1fh｜私聊≤%d 条/天｜群≤%d 条/天" % (
+                self.config.get("proactive_awake", "8-23"),
+                self._num("proactive_quiet_hours", 6.0, 0, 168, cast=float),
+                self._num("proactive_min_interval_hours", 12.0, 0, 720, cast=float),
+                self._num("proactive_daily_cap", 2, 0, 50, cast=int),
+                self._num("proactive_group_daily_cap", 1, 0, 50, cast=int)),
+        ]
+        for umo in targets:
+            d = st.get(umo, {}) or {}
+            lines.append("· %s：今天 %s 条｜上次主动 %s｜上次开口「%s」" % (
+                umo, d.get("count", 0) if d.get("day") == datetime.datetime.now().strftime("%Y-%m-%d") else 0,
+                d.get("last_proactive_at") or "—", str(d.get("last_motive") or "—")[:24]))
+        yield event.plain_result("\n".join(lines))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("主动测试", alias={"proactive_test"})
+    async def cmd_proactive_test(self, event: AstrMessageEvent):
+        """立刻注入一条主动消息（跳过护栏与判断，用来验证链路是否通）。"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not umo:
+            yield event.plain_result("拿不到当前会话标识")
+            return
+        now = datetime.datetime.now()
+        st = (self._pro_state().get(umo) or {})
+        motive = proactive.build_motive(
+            "care", now=now,
+            his_last=str(st.get("last_user_text") or ""),
+            is_group=proactive.is_group_umo(umo),
+            topic=str(st.get("last_user_text") or ""), salt=now.minute)
+        ok = await self._pro_inject(umo, motive)
+        yield event.plain_result(
+            "已注入一条主动消息（动机：%s）；它会按正常回复链路生成" % motive if ok
+            else "注入失败，看日志里的 [SmartReply] 行")
+
+    @filter.after_message_sent()
+    async def _pro_on_sent(self, event: AstrMessageEvent):
+        """主动消息真的发出去了才计入额度（注入成功 ≠ 发出去）。"""
+        try:
+            if not event.get_extra("_smart_reply_proactive"):
+                return
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            st_all = self._pro_state()
+            item = dict(st_all.get(umo, {}) or {})
+            if not item.get("pending_at"):
+                return
+            day = item.get("pending_day") or datetime.datetime.now().strftime("%Y-%m-%d")
+            count = int(item.get("count", 0) or 0) if item.get("day") == day else 0
+            item.update({"day": day, "count": count + 1,
+                         "last_proactive_at": item.get("pending_at"),
+                         "last_motive": item.get("pending_motive") or "",
+                         "last_kind": item.get("pending_kind") or "",
+                         "last_replied": False})
+            for k in ("pending_motive", "pending_kind", "pending_at", "pending_day"):
+                item.pop(k, None)
+            st_all[umo] = item
+            self._pro_state_save(st_all)
+            logger.info("[SmartReply] 主动消息已送出（%s，今日第 %d 条）", umo, count + 1)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[SmartReply] 主动消息记账失败: {e}")
+
+    # ---------------- 主动消息（proactive） ----------------
+    async def initialize(self):
+        """插件加载后启动主动消息循环（默认关闭，配置里开了才起）。"""
+        self._pro_start()
+
+    async def terminate(self):
+        """插件卸载/重载时收尾，避免留下游魂任务。"""
+        self._pro_stop = True
+        task, self._pro_task = self._pro_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _pro_start(self):
+        if not self._pro_enabled():
+            logger.info("[SmartReply] 主动消息未启用（proactive_enabled=false）")
+            return
+        targets = self._pro_targets()
+        if not targets:
+            logger.warning("[SmartReply] 主动消息已启用，但 proactive_targets 是空的")
+            return
+        self._pro_stop = False      # 同一实例二次启动时必须复位，否则循环会立刻退出
+        interval = max(30.0, self._num("proactive_interval_sec", 300, 30, 86400, cast=float))
+        old = self._pro_task
+        if old is not None and not old.done():
+            old.cancel()          # 重载/重入时先停掉上一条循环，避免叠成两个
+        self._pro_task = asyncio.create_task(self._pro_loop(targets, interval))
+        logger.info(
+            "[SmartReply] 主动消息已启用：每 %.0fs 检查一次，目标 %s"
+            "（护栏：清醒 %s / 安静≥%.1fh / 间隔≥%.1fh / 每天≤%s 条）",
+            interval, targets, self.config.get("proactive_awake", "8-23"),
+            self._num("proactive_quiet_hours", 6.0, 0, 168, cast=float),
+            self._num("proactive_min_interval_hours", 12.0, 0, 720, cast=float),
+            self._num("proactive_daily_cap", 2, 0, 50, cast=int),
+        )
+
+    async def _pro_loop(self, targets, interval):
+        # 启动后先跑一轮（等 3 秒让插件加载跑完），免得"刚开要等 5 分钟才生效"
+        first = True
+        while not self._pro_stop:
+            try:
+                await asyncio.sleep(3.0 if first else interval)
+                first = False
+                if self._pro_stop:
+                    return
+                for umo in targets:
+                    try:
+                        await self._pro_tick(umo)
+                    except Exception as e:  # noqa: BLE001
+                        logger.error(f"[SmartReply] 主动消息检查异常（{umo}）: {e}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[SmartReply] 主动消息循环异常（继续跑）: {e}")
+
+    @staticmethod
+    def _pro_path() -> str:
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+            base = os.path.join(str(get_astrbot_plugin_data_path()), "smart_reply")
+        except Exception:  # noqa: BLE001
+            base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+        os.makedirs(base, exist_ok=True)
+        return os.path.join(base, "proactive_state.json")
+
+    def _pro_state(self) -> dict:
+        try:
+            with open(self._pro_path(), encoding="utf-8-sig") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _pro_state_save(self, d: dict) -> None:
+        try:
+            with open(self._pro_path(), "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[SmartReply] 主动消息状态写入失败: {e}")
+
+    def _pro_enabled(self) -> bool:
+        # 总开关 enabled 关掉时，主动消息也不该跑（schema/README 都是这么写的）
+        return self._enabled() and bool(self.config.get("proactive_enabled", False))
+
+    def _pro_targets(self) -> list[str]:
+        raw = self.config.get("proactive_targets", []) or []
+        out = []
+        if isinstance(raw, str):        # 写成字符串时逐字符迭代会全被丢掉，给一次明确告警
+            logger.warning("[SmartReply] proactive_targets 应该是列表，收到字符串 %r", raw[:40])
+            raw = [raw]
+        for u in raw:
+            u = str(u or "").strip()
+            if not u:
+                continue
+            if ":FriendMessage:" not in u and ":GroupMessage:" not in u:
+                logger.warning("[SmartReply] proactive_targets 里的 %r 格式不对"
+                               "（应形如 Bot:FriendMessage:123 / Bot:GroupMessage:456），已跳过", u[:60])
+                continue
+            if u not in out:
+                out.append(u)
+        return out
+
+    @staticmethod
+    def _pro_awake_window(text: str):
+        """解析 `8-23`；跨夜或越界写法直接报错并退回默认（否则会静默永不开口）。"""
+        try:
+            a, b = str(text or "8-23").replace("~", "-").split("-", 1)
+            a, b = int(a), int(b)
+            if not (0 <= a < b <= 24):
+                logger.warning("[SmartReply] proactive_awake=%r 不是 0<=起<止<=24（跨夜不支持），已按 8-23 处理", text)
+                return 8, 23
+            return a, b
+        except Exception:  # noqa: BLE001
+            return 8, 23
+
+    async def _pro_tick(self, umo: str) -> None:
+        """一次检查：护栏 → 场景判断 → 注入 pipeline。"""
+        now = datetime.datetime.now()
+        start, end = self._pro_awake_window(str(self.config.get("proactive_awake", "8-23")))
+        if not proactive.in_awake(now, start, end):
+            logger.debug("[SmartReply] 主动消息：不在清醒时段（%02d:00-%02d:00）", start, end)
+            return
+
+        st = self._pro_state().get(umo, {}) or {}
+        today = now.strftime("%Y-%m-%d")
+        count = int(st.get("count", 0) or 0) if st.get("day") == today else 0
+        cap = self._num("proactive_group_daily_cap", 1, 0, 50, cast=int)             if proactive.is_group_umo(umo) else self._num("proactive_daily_cap", 2, 0, 50, cast=int)
+        if count >= cap:
+            logger.debug("[SmartReply] 主动消息：今天已达上限（%d/%d）", count, cap)
+            return
+
+        if not st.get("last_user_at"):
+            # 对方从没在这个会话说过话（新装/清过状态）：不算"安静了很久"，先别打扰
+            logger.debug("[SmartReply] 主动消息：没有对方发言记录，先不开口（%s）", umo)
+            return
+        quiet_h = proactive.hours_between(self._parse_dt(st.get("last_user_at")), now)
+        since_p = proactive.hours_between(self._parse_dt(st.get("last_proactive_at")), now)
+        need_quiet = self._num("proactive_quiet_hours", 6.0, 0, 168, cast=float)
+        need_gap = self._num("proactive_min_interval_hours", 12.0, 0, 720, cast=float)
+        if quiet_h < need_quiet:
+            logger.debug("[SmartReply] 主动消息：还不够安静（%.1fh < %.1fh）", quiet_h, need_quiet)
+            return
+        if since_p < need_gap:
+            logger.debug("[SmartReply] 主动消息：距上次主动太近（%.1fh < %.1fh）", since_p, need_gap)
+            return
+
+        scene = None
+        if bool(self.config.get("proactive_scene_judge", True)):
+            scene = await self._pro_judge(umo, now, st, quiet_h, since_p, count, cap)
+            if scene and scene.get("act") != "speak":
+                logger.info("[SmartReply] 主动消息：场景判断=%s（%s）→ 这次不说",
+                            scene.get("act"), scene.get("why") or "-")
+                self._pro_state_save(dict(self._pro_state(), **{
+                    umo: dict(st, last_scene={"at": now.strftime("%Y-%m-%d %H:%M"),
+                                              "act": scene.get("act"),
+                                              "why": scene.get("why") or ""})}))
+                return
+
+        kind = (scene or {}).get("kind") or ""
+        hint = (scene or {}).get("hint") or ""
+        is_group = proactive.is_group_umo(umo)
+        motive = proactive.build_motive(
+            kind, now=now, quiet_h=quiet_h,
+            his_last=str(st.get("last_user_text") or ""),
+            action=str(st.get("last_action") or ""),
+            is_group=is_group, topic=str(st.get("last_topic") or ""),
+            salt=count + now.hour)
+
+        if not await self._pro_inject(umo, motive):
+            logger.warning("[SmartReply] 主动消息：注入 pipeline 失败（%s）", umo)
+            return
+
+        # ★ 2026-12-13：额度改在「真的发出去」之后记账（after_message_sent），
+        #   否则被限流/停用/LLM 空回复时，当天额度与 12h 间隔会被白白消耗。
+        cur = self._pro_state()
+        item = dict(cur.get(umo, {}) or {})
+        item.update({"pending_motive": motive, "pending_kind": kind,
+                     "pending_at": now.strftime("%Y-%m-%d %H:%M:%S"), "pending_day": today})
+        cur[umo] = item
+        self._pro_state_save(cur)
+        logger.info("[SmartReply] 主动消息已触发（%s｜%s｜动机：%s）",
+                    kind or "speak", hint or "-", motive[:60])
+
+    def _parse_dt(self, text):
+        try:
+            return datetime.datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S")
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _pro_judge(self, umo, now, st, quiet_h, since_p, count, cap) -> dict | None:
+        """问一次模型：现在该不该开口、开口是什么类型。
+
+        任何失败（没模型/超时/输出不成形）一律返回 ``skip``——判断层坏了宁可不说，
+        不要把"判断失败"当成"可以开口"。
+        """
+        try:
+            provider = await self._get_provider(umo)
+        except Exception as e:  # noqa: BLE001
+            self._warn_throttled("no-provider", f"[SmartReply] 主动消息取模型失败：{e}")
+            return {"act": "skip", "why": "no-provider"}
+        if provider is None:
+            self._warn_throttled("no-provider", "[SmartReply] 主动消息没有可用的 LLM 提供商")
+            return {"act": "skip", "why": "no-provider"}
+        prompt = proactive.build_judge_prompt(
+            now,
+            his_last=str(st.get("last_user_text") or ""),
+            her_last=str(st.get("last_motive") or ""),
+            quiet_h=quiet_h, since_p_h=since_p, count=count, cap=cap,
+            active_hours=self.config.get("proactive_active_hours") or [],
+            last_scene=st.get("last_scene"),
+            action=str(st.get("last_action") or ""),
+            replied=bool(st.get("last_replied")))
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=prompt, system_prompt=proactive.SYSTEM_PROMPT),
+                timeout=15.0)
+        except Exception as e:  # noqa: BLE001
+            logger.info("[SmartReply] 主动消息：场景判断失败（%s）→ 这次不发", e)
+            return {"act": "skip", "why": "judge-error"}
+        raw = str(getattr(resp, "completion_text", "") or "")
+        out = proactive.parse_judge(raw)
+        if not out.get("act"):
+            logger.info("[SmartReply] 主动消息：判断结果不成形 → 这次不发（%r）", raw[:60])
+            return {"act": "skip", "why": "judge-parse"}
+        return out
+
+    async def _pro_inject(self, umo: str, motive: str) -> bool:
+        """合成一条入站事件 → 正常 pipeline（人格/时间/记忆/语音全都生效）。"""
+        try:
+            from astrbot.core.message.components import Plain
+            from astrbot.core.platform.astrbot_message import AstrBotMessage
+            from astrbot.core.platform.message_type import MessageType
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[SmartReply] 合成事件所需模块缺失: {e}")
+            return False
+        platform_id, mtype_s, sid = proactive.parse_umo(umo)
+        if not platform_id or not sid:
+            return False
+        inst = None
+        try:
+            for p in getattr(self.context.platform_manager, "platform_insts", []) or []:
+                if str(getattr(p.meta(), "id", "")) == platform_id:
+                    inst = p
+                    break
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[SmartReply] 查找平台实例失败: {e}")
+        if inst is None:
+            return False
+
+        text = proactive.INERT_TEXT
+        try:
+            msg = AstrBotMessage()
+            msg.type = (MessageType.GROUP_MESSAGE if "Group" in mtype_s
+                        else MessageType.FRIEND_MESSAGE)
+            msg.self_id = str(getattr(getattr(inst, "bot", None), "self_id", "") or "")
+            msg.session_id = sid
+            msg.message_id = "smart-reply-proactive-%d" % int(time.time())
+            msg.message = [Plain(text=text)]
+            msg.message_str = text
+            msg.raw_message = None
+            # 群聊里 sid 是群号，不能当发言人；用该会话最近一个说话的人（没有就留空）
+            st = self._pro_state().get(umo, {}) or {}
+            _uid = str(st.get("last_sender_id") or "") or ("" if "Group" in mtype_s else sid)
+            _nick = str(st.get("last_sender_name") or "")
+            msg.sender = type("_S", (), {"user_id": _uid, "nickname": _nick})()
+            if "Group" in mtype_s:
+                grp = type("_G", (), {})()
+                grp.group_id = sid
+                grp.group_name = ""
+                msg.group = grp
+            event = inst.create_event(msg)
+            event.is_wake = True
+            event.is_at_or_wake_command = True
+            event.set_extra("_smart_reply_proactive", True)
+            event.set_extra("_smart_reply_motive", motive)
+            inst.commit_event(event)
+            self._pro_cleanup.add(umo)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.info(f"[SmartReply] 主动消息注入失败（{type(e).__name__}）: {e}")
+            return False
+
+    @filter.on_llm_request(priority=10)
+    async def _pro_on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        """主动轮：注入动机（临时 part）；普通轮：顺手清掉上一轮留下的惰性消息。"""
+        try:
+            from astrbot.core.agent.message import TextPart
+        except Exception:  # noqa: BLE001
+            TextPart = None
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+
+        if event.get_extra("_smart_reply_proactive"):
+            if TextPart is not None:
+                motive = str(event.get_extra("_smart_reply_motive") or "")
+                parts = list(getattr(req, "extra_user_content_parts", None) or [])
+                if not any(str(getattr(p, "text", "") or "").startswith(proactive.MOTIVE_MARK)
+                           for p in parts):
+                    parts.append(TextPart(text=proactive.build_motive_hint(motive)).mark_as_temp())
+                    req.extra_user_content_parts = parts
+                    logger.info("[SmartReply] 已注入主动开口动机：%s", motive[:40])
+            return
+
+        # 普通轮：记下"对方最后说了什么/什么时候说的"，并清理惰性消息
+        # 只记主动目标会话，否则状态文件会随所有群聊无限膨胀（实测每轮都会写一次）
+        if umo and umo not in self._pro_targets():
+            return
+        try:
+            st = self._pro_state()
+            cur = dict(st.get(umo, {}) or {})
+            cur["last_user_text"] = str(getattr(event, "message_str", "") or "")[:120]
+            cur["last_user_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                cur["last_sender_id"] = str(event.get_sender_id() or "")
+                cur["last_sender_name"] = str(event.get_sender_name() or "")[:40]
+            except Exception:  # noqa: BLE001
+                pass
+            cur["last_topic"] = cur["last_user_text"][:24]
+            st[umo] = cur
+            self._pro_state_save(st)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[SmartReply] 记录对方发言失败: {e}")
+        if umo in self._pro_cleanup:
+            self._pro_cleanup.discard(umo)
+            # 光删库不够：本轮结束会用 run_context.messages 整体回写 history，
+            # 所以内存里的 req.contexts 也要摘掉，才算真清干净。
+            try:
+                ctx = [m for m in (getattr(req, "contexts", None) or [])
+                       if not (isinstance(m, dict) and m.get("role") == "user"
+                               and self._is_inert(self._msg_text(m)))]
+                if len(ctx) != len(getattr(req, "contexts", None) or []):
+                    req.contexts = ctx
+                    logger.info("[SmartReply] 已从本轮上下文摘掉占位消息")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[SmartReply] 上下文清理失败: {e}")
+            await self._pro_strip_inert(umo)
+
+    @staticmethod
+    def _is_inert(text: str) -> bool:
+        """这条是不是主动轮留下的占位消息。
+
+        注意：落库的内容是「占位文本 + 框架追加的 <system_reminder>…」，
+        所以**不能**用等号比较（第一版就是这么写的，结果一条都删不掉）。
+        """
+        t = str(text or "").strip()
+        return t.startswith(proactive.INERT_TEXT) or t.startswith("【系统注记】本轮没有用户发言")
+
+    @staticmethod
+    def _msg_text(m: dict) -> str:
+        c = m.get("content")
+        if isinstance(c, list):
+            return "".join(str(p.get("text") or "") for p in c
+                           if isinstance(p, dict) and p.get("type") == "text")
+        t = str(c or "")
+        for parse in (json.loads, __import__("ast").literal_eval):
+            try:
+                parts = parse(t)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(parts, list):
+                return "".join(str(p.get("text") or "") for p in parts
+                               if isinstance(p, dict) and p.get("type") == "text")
+        return t
+
+    async def _pro_strip_inert(self, umo: str) -> int:
+        """把历史里那条「系统注记」的占位消息删掉（用户看不到，但它会污染上下文）。"""
+        try:
+            cm = getattr(self.context, "conversation_manager", None)
+            if cm is None:
+                return 0
+            cid = await cm.get_curr_conversation_id(umo)
+            if not cid:
+                return 0
+            conv = await cm.get_conversation(umo, cid)
+            if not conv:
+                return 0
+            # ★ 2026-12-13 修：Conversation 的字段是 history（core/db/po.py），没有 content。
+            content = conv.history
+            msgs = content if isinstance(content, list) else json.loads(content or "[]")
+            if not isinstance(msgs, list):
+                return 0
+            kept = [m for m in msgs
+                    if not (isinstance(m, dict) and m.get("role") == "user"
+                            and self._is_inert(self._msg_text(m)))]
+            n = len(msgs) - len(kept)
+            if n:
+                await cm.update_conversation(umo, cid, history=kept)
+                logger.info("[SmartReply] 已清理 %d 条主动消息占位记录（%s）", n, umo)
+            return n
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[SmartReply] 清理占位记录失败: {e}")
+            return 0
+
     # ---------------- 消息监听 ----------------
     @filter.event_message_type(EventMessageType.ALL)
     async def on_message(self, event: AstrMessageEvent):
         try:
             if not self._enabled():
+                return
+            # ★ 2026-12-13：主动消息合成的那条事件也要过一遍本钩子——它 is_at_or_wake_command=True，
+            #   会被 _is_addressed 当成"有人叫它"，抢在主动轮之前被动回一句，还把 _has_send_oper 置真
+            #   导致主动轮的 LLM 阶段被跳过。这里直接放行。
+            if event.get_extra("_smart_reply_proactive"):
                 return
             text = (event.get_message_str() or "").strip()
             if not text:

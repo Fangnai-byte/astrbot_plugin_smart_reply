@@ -22,7 +22,7 @@ def check(name, cond):
 
 
 class FakePM:
-    def __init__(self, framework_persona, route_persona="【人格】绫地宁宁"):
+    def __init__(self, framework_persona, route_persona="【人格】小助手"):
         self.framework_persona = framework_persona
         self.route_persona = route_persona
         self.framework_calls = 0
@@ -37,13 +37,13 @@ class FakePM:
 
     def get_persona_v3_by_id(self, persona_id):
         self.route_calls += 1
-        if persona_id == "绫地宁宁" and self.route_persona:
+        if persona_id == "小助手" and self.route_persona:
             return {"name": persona_id, "prompt": self.route_persona}
         return None
 
 
 class FakeACM:
-    def __init__(self, pid="绫地宁宁"):
+    def __init__(self, pid="小助手"):
         self.pid = pid
         self.calls = 0
 
@@ -92,7 +92,7 @@ async def run():
         acm = FakeACM()
         o = build(pm, acm)
         sp.get_async = fake_sp({"persona_id": "别的"})
-        got = await o._resolve_persona_prompt(FakeEvent(), "绫地宁宁:GroupMessage:1", None)
+        got = await o._resolve_persona_prompt(FakeEvent(), "小助手:GroupMessage:1", None)
         check("用框架的人格", got == "【人格】框架给的")
         check("没碰路由", not pm.route_calls and not acm.calls)
 
@@ -101,8 +101,8 @@ async def run():
         acm = FakeACM()
         o = build(pm, acm)
         sp.get_async = fake_sp({})
-        got = await o._resolve_persona_prompt(FakeEvent(), "绫地宁宁:GroupMessage:1", None)
-        check("兜底命中人格", got == "【人格】绫地宁宁")
+        got = await o._resolve_persona_prompt(FakeEvent(), "小助手:GroupMessage:1", None)
+        check("兜底命中人格", got == "【人格】小助手")
         check("读的是本会话配置", acm.calls == 1)
 
         print("[3] 框架抛异常也照样兜底")
@@ -110,16 +110,16 @@ async def run():
         acm = FakeACM()
         o = build(pm, acm)
         sp.get_async = fake_sp({})
-        got = await o._resolve_persona_prompt(FakeEvent(), "绫地宁宁:GroupMessage:1", None)
-        check("异常不吞掉兜底", got == "【人格】绫地宁宁")
+        got = await o._resolve_persona_prompt(FakeEvent(), "小助手:GroupMessage:1", None)
+        check("异常不吞掉兜底", got == "【人格】小助手")
 
         print("[4] 会话级配置优先于路由配置")
         pm = FakePM(None)
         acm = FakeACM(pid="不该被用")
         o = build(pm, acm)
-        sp.get_async = fake_sp({"persona_id": "绫地宁宁"})
-        got = await o._resolve_persona_prompt(FakeEvent(), "绫地宁宁:GroupMessage:1", None)
-        check("用了会话级人格", got == "【人格】绫地宁宁")
+        sp.get_async = fake_sp({"persona_id": "小助手"})
+        got = await o._resolve_persona_prompt(FakeEvent(), "小助手:GroupMessage:1", None)
+        check("用了会话级人格", got == "【人格】小助手")
         check("没回落 acm", acm.calls == 0)
 
         print("[5] 两路都拿不到就给可观测告警")
@@ -127,7 +127,7 @@ async def run():
         acm = FakeACM(pid="查无此人")
         o = build(pm, acm)
         sp.get_async = fake_sp({})
-        got = await o._resolve_persona_prompt(FakeEvent(), "绫地宁宁:GroupMessage:1", None)
+        got = await o._resolve_persona_prompt(FakeEvent(), "小助手:GroupMessage:1", None)
         check("返回空串", got == "")
         check("留下告警痕迹", "persona" in o._warn_at)
     finally:

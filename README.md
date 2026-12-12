@@ -73,6 +73,8 @@
 - 冷却拉长：`cooldown_seconds × backoff_base ^ 档位`，上限 `backoff_cap` 倍；
 - 档位上限 `max_level`；只要有人接话，档位立刻清零。
 
+> 引用行为不在此插件控制：见 AstrBot 的 `platform_settings.reply_with_quote`。
+
 ## 配置项
 
 | 配置 | 默认 | 说明 |
@@ -88,7 +90,6 @@
 | `user_blacklist` | `[]` | 用户黑名单，任何模式下都生效 |
 | `ignore_user_ids` | `[]` | 不触发的 QQ 号，等效于追加到用户黑名单 |
 | `ignore_group_ids` | `[]` | 不触发的群号，等效于追加到群黑名单 |
-| `no_quote` | `true` | 兼容项，已不再生效：回复统一走 `event.send`，恒为直接发送、不带引用 |
 | `window_seconds` | `120` | 频次统计的时间窗口（秒） |
 | `min_msgs` | `3` | 窗口内条数少于这个数算冷清，不插话也不问模型 |
 | `spam_msgs` | `0` | 窗口内条数达到这个数算刷屏；`0` 表示不判断刷屏 |
@@ -161,3 +162,39 @@ python3 tests/test_smart_reply_link.py  # 会话接入 / 人格拼接 / 写回�
 - 冷却、缓存、降频记录都只在内存里，插件重载或 AstrBot 重启即清空，不留痕。
 - 默认接在当前会话上（`link_session`）：判断时带上最近 `link_context_max_msgs` 条会话历史，并把当前生效的人格拼进系统提示词（`# Persona Instructions` 在前、插话任务在后），回复后把这次插话写回会话历史，机器人的正常对话因此知道它说过这句；不想要这个耦合就关掉 `link_session`，退回独立会话 `<会话>:smart-reply-judge`。
 - 仅支持 `aiocqhttp` 平台，AstrBot 版本要求 `>= v4.12.0`。
+
+## 主动消息（proactive）
+
+和「智能接话」是两条独立的路：接话是**别人说话了，它决定要不要插一句**；
+主动消息是**很久没动静，它自己找话说**。
+
+开启（默认关闭）：
+
+```jsonc
+{
+  "proactive_enabled": true,
+  "proactive_targets": ["BotName:FriendMessage:123456", "BotName:GroupMessage:789012"],
+  "proactive_interval_sec": 300,      // 多久检查一次
+  "proactive_awake": "8-23",          // 允许开口的时段（左闭右开）
+  "proactive_quiet_hours": 6.0,       // 对方安静多久才考虑
+  "proactive_min_interval_hours": 12.0,
+  "proactive_daily_cap": 2,           // 私聊每天上限
+  "proactive_group_daily_cap": 1,     // 群聊每天上限
+  "proactive_scene_judge": true,      // 用模型判断"现在该不该开口"
+  "proactive_active_hours": [14, 21]  // 对方平时活跃的小时（只作判断参考）
+}
+```
+
+工作方式：
+
+1. **硬护栏**：不在 `proactive_awake` 时段、今天已达上限、距上次主动太近、对方还不够安静 → 直接跳过，不花 token；
+2. **场景判断**：把「对方最后说了什么 / 自己上次说了什么 / 对方回没回 / 现在几点 / 自己手上在忙什么」交给模型，要它输出
+   `{"act":"speak|wait|skip","kind":"greet|care|followup|share|tease|miss","why":"…","hint":"…"}`；
+3. **走正常管线**：`speak` 时合成一条入站事件交给 AstrBot 的 pipeline，人格、时间提醒、记忆、语音全都生效；
+4. **不污染会话**：注入的那条"用户消息"只是一句 `【系统注记】本轮没有用户发言…`，
+   真正的动机放在 `event.extra` 里，由 `on_llm_request` 以 `【主动开口】…` 的**临时** part 注入（不落库）；
+   下一轮真实消息进来时，那条占位消息会被自动从历史里删掉。
+
+命令：`/主动`（看目标、护栏、今天发了几条）、`/主动测试`（立即注入一条，验证链路是否通）。
+
+> 说明：主动开口的「动机」是通过 `extra_user_content_parts` 的临时部件注入的，只有 AstrBot **内建 runner** 会消费它；会话若路由到第三方 agent runner（dify / coze / dashscope 等），模型只会看到占位消息。

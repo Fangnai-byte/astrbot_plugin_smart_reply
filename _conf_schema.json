@@ -85,12 +85,6 @@
     "type": "list",
     "default": []
   },
-  "no_quote": {
-    "description": "回复时不引用原消息（兼容项，已失效）",
-    "hint": "自 2.2.0 起不再生效：发送统一走 event.send，恒为直接发送、不引用原消息。此项仅为兼容旧配置保留，改动它不影响实际行为。",
-    "type": "bool",
-    "default": true
-  },
   "window_seconds": {
     "description": "频次统计时间窗口（秒）",
     "hint": "只统计最近这么多秒的消息条数，用来判断冷清 / 刷屏。",
@@ -222,5 +216,62 @@
     "hint": "只把最近这么多条会话历史当上下文，越少越省 token；0 表示不带历史（仍走人格）。仅在「接在当前会话上」开启时生效。",
     "type": "int",
     "default": 10
+  },
+  "proactive_enabled": {
+    "description": "启用主动消息（机器人在合适的时机自己开口）",
+    "type": "bool",
+    "default": false,
+    "hint": "和上面的「智能接话」独立：接话是被动插话，主动消息是隔了很久没动静时它自己找话说。开启前先在 proactive_targets 里填会话。（改动后需重载插件）"
+  },
+  "proactive_targets": {
+    "description": "主动消息的目标会话（umo 列表）",
+    "type": "list",
+    "default": [],
+    "hint": "每项形如 `机器人名:FriendMessage:QQ号` 或 `机器人名:GroupMessage:群号`，各自独立计时/计数。群目标另有 proactive_group_daily_cap。（改动后需重载插件）"
+  },
+  "proactive_interval_sec": {
+    "description": "主动消息检查间隔（秒）",
+    "type": "int",
+    "default": 300,
+    "hint": "每这么久醒一次，按护栏判断要不要开口（最少 30 秒）。（改动后需重载插件）"
+  },
+  "proactive_awake": {
+    "description": "允许开口的时段",
+    "type": "string",
+    "default": "8-23",
+    "hint": "格式 `起点-终点`（左闭右开，24 小时制），例如 `8-23` 表示 08:00~22:59。（改动后需重载插件）"
+  },
+  "proactive_quiet_hours": {
+    "description": "对方安静多久才考虑开口（小时）",
+    "type": "float",
+    "default": 6.0
+  },
+  "proactive_min_interval_hours": {
+    "description": "两次主动之间至少隔多久（小时）",
+    "type": "float",
+    "default": 12.0
+  },
+  "proactive_daily_cap": {
+    "description": "私聊目标每天最多几条",
+    "type": "int",
+    "default": 2
+  },
+  "proactive_group_daily_cap": {
+    "description": "群聊目标每天最多几条",
+    "type": "int",
+    "default": 1,
+    "hint": "群里比私聊更克制，默认 1 条/天。"
+  },
+  "proactive_scene_judge": {
+    "description": "用模型判断「现在该不该开口」",
+    "type": "bool",
+    "default": true,
+    "hint": "开着：硬护栏（时段/上限/间隔/安静）只做兜底，是否开口交给模型看上下文决定，输出 speak/wait/skip 与要点。关掉则护栏通过就直接开口。"
+  },
+  "proactive_active_hours": {
+    "description": "对方通常活跃的小时（给判断参考）",
+    "type": "list",
+    "default": [],
+    "hint": "例如 [14, 21, 22]。只作为判断时的参考信息，不做硬性限制。"
   }
 }

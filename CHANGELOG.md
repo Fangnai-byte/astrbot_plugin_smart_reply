@@ -1,3 +1,64 @@
+# Changelog
+
+## [2.3.3] - 2026-12-13
+
+### 改进
+- **删掉早已失效的 `no_quote`**：自 2.2.0 起回复统一走 `event.send`（恒不引用），
+  这个配置项与 `_no_quote()` 方法都是死代码。schema/README 里一并移除；
+  引用行为由 AstrBot 的 `platform_settings.reply_with_quote` 控制。
+- **`last_scene` 真正用起来**：上次场景判断（act / 理由 / 时间）现在会作为一条事实
+  进判断提示词（`- 上次判断：wait（他刚走开）@ 2026-12-12 21:40`），
+  模型据此避免"上一轮判了 wait、这一轮又原地重判"。
+## [2.3.2] - 2026-12-13
+
+### 修复（代码审查）
+- **占位消息删不掉**：`Conversation` 只有 `history` 字段（`core/db/po.py`），代码读的是 `content`，
+  异常被吞成 debug 日志。改读 `conv.history`，并同时过滤 `req.contexts`
+  （本轮结束会整体回写历史，只改库等于没改）。
+- **主动轮会被自己的被动接话抢跑**：合成事件 `is_at_or_wake_command=True`，`_is_addressed`
+  认为"有人叫它"，可能先发一条被动回复、并把 `_has_send_oper` 置真导致主动轮的 LLM 阶段被跳过。
+  `on_message` 里直接放行 `_smart_reply_proactive` 事件。
+- **判定失败被当成"可以开口"**：`_pro_judge` 在无模型/超时/JSON 不成形时返回 `None`，
+  而 `_pro_tick` 只在 `act != speak` 时放弃。现在失败统一返回 `{"act":"skip"}`，并包了 try。
+- **`enabled` 总开关管不到主动消息**：`_pro_enabled()` 现在同时要求 `self._enabled()`。
+- **额度在"注入成功"时就扣**：改成 `after_message_sent` 里确实发出后才计数（pending_* 字段过渡）。
+- **状态整段覆盖**：判定期间写入的 `last_user_at/last_sender_*` 会被旧快照抹掉，改为按键合并。
+- **`proactive_awake` 跨夜写法静默失效**（`24-8` 恒 False）：现在校验 `0<=起<止<=24`，
+  不合规直接告警并退回 8-23。
+- **从没说过话的会话会被立刻开口**：`last_user_at` 缺失时不再视为"安静很久"，直接跳过。
+- **`last_topic` 没写入**：群聊动机恒为"群里安静下来了…"，现在普通轮会记录话题。
+- **`proactive_targets` 格式错静默丢弃**：现在逐条 warning 说明正确格式。
+- **`_pro_stop` 不复位**：同一实例二次启动会立刻退出，`_pro_start` 开头复位。
+- `metadata.yaml` 的 `astrbot_version` 抬到 `>=4.28.0`（主动消息用到 `TextPart` /
+  `extra_user_content_parts`），README 注明第三方 agent runner 不消费临时部件。
+## [2.3.1] - 2026-12-13
+
+### 修复（主动消息）
+- **占位消息删不掉**：落库内容是「`【系统注记】…` + 框架追加的 `<system_reminder>…`」，
+  按等号比较永远不相等，于是占位消息会一直留在历史里。改成 `startswith` 判断
+  （`_is_inert`）。
+- **重载会叠两条检查循环**：`_pro_start` 先取消旧任务再建新的。
+- **状态文件无限膨胀**：`on_llm_request` 原来给所有会话都记 `last_user_at`，
+  现在只记 `proactive_targets` 里的会话。
+- **群聊合成事件的 sender 是群号**：改用该会话"最近一个发言人"（`last_sender_id` /
+  `last_sender_name`，没有就留空；私聊仍用对方 id）。
+- **开关打开后要等一个检查间隔才生效**：循环改为启动后 3 秒先跑一轮，之后按 interval 循环。
+## [2.3.0] - 2026-12-12
+
+### 新增
+- **主动消息（proactive）**：隔了很久没动静时，机器人自己找话说（和「智能接话」互不干扰）。
+  决策分两层：先过硬护栏（清醒时段 / 每天条数 / 最小间隔 / 最小安静时长），
+  再让模型看一眼「对方最后说了什么 / 自己上次说了什么 / 对方回没回 / 现在几点」，
+  输出 `{act: speak|wait|skip, kind, why, hint}`；只有 `speak` 才开口。
+  通道走 AstrBot **正常 pipeline**（合成一条入站事件），人格、时间提醒、记忆、语音全都生效。
+  注入的"用户消息"只是一句 `【系统注记】本轮没有用户发言…`，真正的动机放在
+  `event.extra` 里，由 `on_llm_request` 以 `【主动开口】…` 的临时 part 注入（不落库）；
+  下一轮真实消息进来时，那条占位消息会从历史里自动清掉。
+- 新增命令：`/主动`（状态：目标、护栏、今天发了几条）、`/主动测试`（立即注入一条，验证链路）。
+- 新增配置：`proactive_enabled`、`proactive_targets`、`proactive_interval_sec`、
+  `proactive_awake`、`proactive_quiet_hours`、`proactive_min_interval_hours`、
+  `proactive_daily_cap`、`proactive_group_daily_cap`、`proactive_scene_judge`、
+  `proactive_active_hours`。**默认关闭**。
 ## [2.2.0] - 2026-09-16
 
 ### 新增
